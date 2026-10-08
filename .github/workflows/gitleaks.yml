@@ -1,0 +1,68 @@
+name: gitleaks
+
+# Reusable org-wide secret scanner. Single source of truth for OpenTollGate
+# repos — migrated verbatim from Amperstrand/.github#1 (tollgate-module-basic-go#758
+# consolidation); that repo remains readable but this one is authoritative.
+# Full git-history scan with the pinned gitleaks binary — no third-party
+# action dependency, no license question, deterministic version.
+#
+# Callers add:
+#   jobs:
+#     gitleaks:
+#       uses: Amperstrand/.github/.github/workflows/gitleaks.yml@main
+#
+# Caller repos may drop a .gitleaks.toml at their root; it is picked up
+# automatically for allowlists (test fixtures, remediated historical paths).
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # NOTE (2026-10-07): this workflow failed with zero output on every
+      # event since 2026-10-05 across all callers. Rebuilt scoped-by-event
+      # (same fix the three active repos already shipped locally as
+      # tollgate-module-basic-go#108 / PRTA#22 / omarchy-cashu#64):
+      #   pull_request -> new commits only (fast, always relevant)
+      #   push         -> the pushed range (direct pushes skip PR scans)
+      #   schedule     -> full history (rule updates + old smuggles)
+      # Callers' repo .gitleaks.toml MUST start with:
+      #   [extend]\nuseDefault = true
+      # — a config without it silently REPLACES the default ruleset
+      # (found live in PRTA and nodns-poc). And allowlists suppressing
+      # generic-api-key need regexTarget = "match" (the "secret" target
+      # does not apply to that rule's group resolution).
+      - name: Run gitleaks (scoped by event)
+        run: |
+          set -euo pipefail
+          VERSION="8.30.1"
+          curl -sSfL --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tgz
+          tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+          CONFIG=""
+          [ -f .gitleaks.toml ] && CONFIG="--config .gitleaks.toml"
+          BASE=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BASE="${{ github.event.before }}"
+          fi
+          if [ -n "${BASE:-}" ] && git cat-file -e "$BASE" 2>/dev/null; then
+            echo "scanning new commits only: $BASE..HEAD"
+            gitleaks git . --redact --verbose $CONFIG --log-opts="$BASE..HEAD"
+          else
+            echo "no resolvable base — scanning full history"
+            gitleaks git . --redact --verbose $CONFIG
+          fi
