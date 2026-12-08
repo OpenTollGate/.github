@@ -1,0 +1,29 @@
+# Runs the shared gitleaks workflow on this repository, the way a caller does.
+# One real Actions run per change to the workflow or the org rules, so a broken
+# fetch or compose step shows here before any caller gets it. Nothing here looks
+# for leaks in this repository: the point is that the run completes.
+name: gitleaks self-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      ruleset:
+        description: "org = default rules + org rules; default = the default rules alone"
+        type: choice
+        options: [org, default]
+        default: org
+  pull_request:
+    paths: [.github/workflows/gitleaks.yml, .github/workflows/gitleaks-selftest.yml, gitleaks-org.toml]
+  push:
+    branches: [main]
+    paths: [.github/workflows/gitleaks.yml, .github/workflows/gitleaks-selftest.yml, gitleaks-org.toml]
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    # a local call: the workflow of this commit, which is what a pull request needs to test
+    uses: ./.github/workflows/gitleaks.yml
+    with:
+      ruleset: ${{ inputs.ruleset || 'org' }}
