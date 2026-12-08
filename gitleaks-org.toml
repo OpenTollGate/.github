@@ -1,0 +1,84 @@
+# Same rules as gitleaks-org.toml in Amperstrand/.github (ported 2026-12-08 with the workflow change).
+# Keep the two files identical, and measure the callers of both before changing either.
+# Org gitleaks rules: three blind spots of gitleaks 8.30.1's default rule set.
+# Used by .github/workflows/gitleaks.yml for every caller (input `ruleset`, default `org`).
+#
+# Why this file exists (2026-12-07): a private repository printed five live secret values in
+# a Markdown document on its default branch for five months, under a heading that said the
+# values were "stored in Cloudflare, not in git", while the daily full-history scan stayed
+# green on them. The default rules cannot see those lines:
+#   - Markdown bold after the name (`- **dev ADMIN_TOKEN:** <value>`) breaks the default
+#     "generic-api-key" pattern, and a name such as COCO_SEED_HEX contains none of its keywords;
+#   - no default rule looks at HTML attributes (a key as an input's `placeholder`).
+#
+# How it is layered: the workflow composes the scan config from this file and, when the
+# repository has one, its own .gitleaks.toml on top. The rules here never replace the default
+# rule set and never override a repository's allowlists (verified: every line the repository
+# config reported before is still reported, and its allowlisted secrets stay suppressed).
+#
+# Deliberately narrow. The obvious rule ("any key/secret/seed name, then long hex") fires on
+# key material used as DATA: Lightning BOLT test vectors, cashu NUT examples, fixtures
+# (measured 2026-12-07 over the tracked files of the org's checkouts: 188 hits in bolts,
+# 256 in bolty-rs, 126 in NUTs). This rule accepts only configuration-style names, which
+# leaves those at 0, 0 and 2. What it does not catch: a value in free prose with no
+# recognisable name next to it.
+#
+# Standalone use: `gitleaks dir . --config gitleaks-org.toml` (it switches the default set on).
+# To layer it under your own config BY HAND, point your .gitleaks.toml at it INSTEAD of
+# `useDefault = true` (gitleaks 8.30.1 refuses a config that sets both). Do not commit
+# that path: the workflow composes the layers itself in CI.
+#   [extend]
+#   path = "<path to this file>"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "named-hex-secret"
+description = "A configuration-style name (ADMIN_TOKEN, COCO_SEED_HEX, HERMES_API_KEY, 'API key') followed, through punctuation, by a long hexadecimal value"
+regex = '''(?i)(?:(?-i:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|SEED|SALT|PASSW[A-Z]*|CREDENTIAL)[A-Z0-9_]*)|api[ _-]?keys?|admin[ _-]?(?:key|token)s?|private[ _-]?keys?|wallet[ _-]?seeds?|master[ _-]?(?:key|seed)s?|signing[ _-]?keys?|bearer[ _-]?tokens?)(?:[ \t]*\([a-z ]+\))?(?:[ \t]|[*`"']|[:=]|>){0,4}(?:[:=]|[`"'])(?:[ \t]|[*`"']|[:=]|>){0,8}([0-9a-f]{32,})'''
+entropy = 2.9
+secretGroup = 1
+keywords = ["key", "token", "secret", "seed", "salt", "passw", "credential", "api", "admin", "private", "wallet", "master", "signing", "bearer"]
+# A name that says it is public is taken at its word (measured 2026-12-07: 7 such lines in two
+# callers, all public keys). This engine has no lookbehind, so it is an allowlist on the finding's
+# own match: only a finding whose name, at the start of the match, is PUBKEY or PUBLIC KEY (with or
+# without the underscore) is let through. A PUBKEY mentioned elsewhere on the line lets nothing through.
+  [[rules.allowlists]]
+  description = "PUBKEY and PUBLIC KEY are public by name"
+  regexTarget = "match"
+  regexes = [
+    '''^[A-Z0-9_]*PUB(?:LIC)?_?KEY[A-Z0-9_]*[ \t]*[:=]''',
+  ]
+
+[[rules]]
+id = "html-form-secret-attribute"
+description = "A key/token/secret/password input whose placeholder or value attribute holds a long value (id or name first)"
+regex = '''(?is)<input\b[^>]*\b(?:id|name)="[^"]*(?:key|token|secret|pass)[^"]*"[^>]*\s(?:placeholder|value)="([^"\s]{16,})"'''
+entropy = 3.0
+secretGroup = 1
+keywords = ["placeholder", "value="]
+[rules.allowlist]
+regexTarget = "secret"
+regexes = [
+  '''(?i)^[<{\[(|]*(?:your|enter|insert|paste|type|place|ex|eg|example|sample|dummy|test|todo|fixme|redacted|hidden|change|replace|my)(?:[ _:,-]|$)''',
+  '''^[<{\[(|*xX…. \t-]{4,}$''',
+  '''(?i)(?:here|placeholder|changeme|replace|redacted|example\.com|notareal|not-a-real|sample)''',
+  '''[^\x00-\x7F]''',
+]
+
+[[rules]]
+id = "html-form-secret-attribute-first"
+description = "As html-form-secret-attribute, for inputs where the value attribute comes before the id or name"
+regex = '''(?is)<input\b[^>]*\s(?:placeholder|value)="([^"\s]{16,})"[^>]*\b(?:id|name)="[^"]*(?:key|token|secret|pass)[^"]*"'''
+entropy = 3.0
+secretGroup = 1
+keywords = ["placeholder", "value="]
+[rules.allowlist]
+regexTarget = "secret"
+regexes = [
+  '''(?i)^[<{\[(|]*(?:your|enter|insert|paste|type|place|ex|eg|example|sample|dummy|test|todo|fixme|redacted|hidden|change|replace|my)(?:[ _:,-]|$)''',
+  '''^[<{\[(|*xX…. \t-]{4,}$''',
+  '''(?i)(?:here|placeholder|changeme|replace|redacted|example\.com|notareal|not-a-real|sample)''',
+  '''[^\x00-\x7F]''',
+]

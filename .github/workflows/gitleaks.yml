@@ -1,7 +1,7 @@
 name: gitleaks
 
 # Reusable org-wide secret scanner. Single source of truth for OpenTollGate
-# repos — migrated verbatim from Amperstrand/.github#1 (tollgate-module-basic-go#758
+# repos — migrated from Amperstrand/.github#1 (tollgate-module-basic-go#758
 # consolidation); that repo remains readable but this one is authoritative.
 # Full git-history scan with the pinned gitleaks binary — no third-party
 # action dependency, no license question, deterministic version.
@@ -9,13 +9,24 @@ name: gitleaks
 # Callers add:
 #   jobs:
 #     gitleaks:
-#       uses: Amperstrand/.github/.github/workflows/gitleaks.yml@main
+#       uses: OpenTollGate/.github/.github/workflows/gitleaks.yml@main
 #
-# Caller repos may drop a .gitleaks.toml at their root; it is picked up
-# automatically for allowlists (test fixtures, remediated historical paths).
+# Scan config, in this order (input `ruleset`, default `org`): gitleaks' default
+# rules, then gitleaks-org.toml from this repository, then the caller's own
+# .gitleaks.toml when it has one. `with: ruleset: default` is the behaviour this
+# workflow had before 2026-12-08 (the caller's config alone, or the default rules).
+# Ported from Amperstrand/.github#23; the two gitleaks-org.toml files are identical.
 
 on:
   workflow_call:
+    inputs:
+      # 'org' (default): default rules + gitleaks-org.toml + the caller's
+      # .gitleaks.toml, in that order. 'default': caller .gitleaks.toml or the
+      # default rules only (the behaviour before 2026-12-08).
+      ruleset:
+        required: false
+        type: string
+        default: 'org'
 
 permissions:
   contents: read
@@ -43,6 +54,62 @@ jobs:
       # (found live in PRTA and nodns-poc). And allowlists suppressing
       # generic-api-key need regexTarget = "match" (the "secret" target
       # does not apply to that rule's group resolution).
+      # The org rules travel with the workflow: this checks out the same commit of this
+      # repository that the caller's `uses:` resolved to. job.workflow_repository /
+      # job.workflow_sha are the documented way for a reusable workflow to name its own
+      # source (GitHub docs, "job context"; github/community#113568). Do not use
+      # github.action_repository / github.action_ref here: in a reusable workflow they
+      # name the caller, so the org file would be missing on every caller. The checkout
+      # is public, so the default token is enough.
+      - name: Fetch org gitleaks rules
+        if: inputs.ruleset == 'org'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-gitleaks
+          persist-credentials: false
+
+      # Writes the composed config inside the workspace, as a file: the same files give
+      # the same result when the scan is run locally by hand (see README, "Org rules").
+      - name: Compose gitleaks config (default rules, org rules, caller config)
+        run: |
+          set -euo pipefail
+          # A repository config that extends nothing switches the default rules OFF: gitleaks
+          # runs that file alone (found live in PRTA and nodns-poc, and again on 2026-12-07 in a
+          # caller that was green that way on a history its own rules read as 124 findings).
+          # Said, not refused: which rules run is the caller's decision.
+          if [ -f .gitleaks.toml ] && ! grep -q -E '^[[:space:]]*(useDefault[[:space:]]*=|path[[:space:]]*=)' .gitleaks.toml; then
+            echo "::warning file=.gitleaks.toml,title=gitleaks runs this config alone::it extends nothing, so the default rules are OFF. Add [extend] useDefault = true (or path = ...) unless that is meant."
+          fi
+          CONFIG_ARGS=""
+          if [ "${{ inputs.ruleset }}" = "org" ]; then
+            ORG=".org-gitleaks/gitleaks-org.toml"
+            if [ ! -s "$ORG" ]; then
+              echo "::error::org rules file $ORG is missing — the 'Fetch org gitleaks rules' step did not check out this workflow's own repository. This is NOT a leak finding. Check that step, or pass ruleset: default to opt this caller out."
+              exit 1
+            fi
+            # the org file is standalone (it switches the default set on); strip that when layering
+            grep -v -E '^\[extend\][[:space:]]*$|^useDefault[[:space:]]*=' "$ORG" > .gitleaks.org-part.toml
+            {
+              echo "[extend]"
+              if [ -f .gitleaks.toml ]; then
+                echo "path = \"$(pwd)/.gitleaks.toml\""
+              else
+                echo "useDefault = true"
+              fi
+              echo
+              cat .gitleaks.org-part.toml
+            } > .gitleaks.composed.toml
+            CONFIG_ARGS="--config .gitleaks.composed.toml"
+          elif [ -f .gitleaks.toml ]; then
+            CONFIG_ARGS="--config .gitleaks.toml"
+          fi
+          echo "CONFIG_ARGS=$CONFIG_ARGS" >> "$GITHUB_ENV"
+          echo "config: ${CONFIG_ARGS:-(default rules)}"
+
+      # The install stays in this step here (hosted runner, /usr/local/bin); the compose
+      # step above has already written the config the scan uses.
       - name: Run gitleaks (scoped by event)
         run: |
           set -euo pipefail
@@ -51,8 +118,8 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" \
             -o /tmp/gitleaks.tgz
           tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
-          CONFIG=""
-          [ -f .gitleaks.toml ] && CONFIG="--config .gitleaks.toml"
+          # an array, so a config path with spaces stays one argument
+          read -r -a CONFIG <<< "${CONFIG_ARGS:-}"
           BASE=""
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE="${{ github.event.pull_request.base.sha }}"
@@ -61,8 +128,8 @@ jobs:
           fi
           if [ -n "${BASE:-}" ] && git cat-file -e "$BASE" 2>/dev/null; then
             echo "scanning new commits only: $BASE..HEAD"
-            gitleaks git . --redact --verbose $CONFIG --log-opts="$BASE..HEAD"
+            gitleaks git . --redact --verbose "${CONFIG[@]}" --log-opts="$BASE..HEAD"
           else
             echo "no resolvable base — scanning full history"
-            gitleaks git . --redact --verbose $CONFIG
+            gitleaks git . --redact --verbose "${CONFIG[@]}"
           fi
